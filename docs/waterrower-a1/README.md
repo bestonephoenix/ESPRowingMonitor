@@ -120,10 +120,11 @@ pio device monitor --port /dev/serial/by-id/usb-1a86_USB_Serial-if00-port0 --bau
 | 15 | **Disable deep-sleep timer (`DEEP_SLEEP_TIMEOUT = 0`)** | Board will use a physical battery ON/OFF switch; previously `power-manager.controller.cpp` slept after 2 minutes of idle time with no BLE client, turning the screen off. Guarded with `if constexpr (Configurations::deepSleepTimeout > 0)`. |
 | 16 | **Auto-pause session summary popup (`10 s` idle) with `RESUME` / `SAVE`** | Freezes active time at last stroke, shows session summary (`TIME`, `DISTANCE`, `STROKES`, `AVG SPLIT`, `AVG WATTS`, `AVG SPM`), auto-resumes if rowing restarts (or on `RESUME` tap), and saves sessions to LittleFS `/sessions.csv` (+ Serial log) on `SAVE`. |
 | 17 | **Vector `ESP ROWER` boot logo** | Replaced the bring-up R/G/B/W test swatches with a crisp zero-bitmap vector logo (flywheel ring with 6 magnet ticks, rowing shell, rower silhouette, oar, water ripples, `ESP ROWER` wordmark, and boot bar). |
-| 18 | **SD-first `/sessions.csv` save with LittleFS fallback** | Both microSD and LittleFS flash are non-volatile (survive power-off). `SAVE` mounts the `VSPI` SD slot (`CS=5`) via `SdFat`, appends + syncs + cleanly unmounts (safe to remove anytime), and falls back to LittleFS if no card is inserted. |
+| 18 | **SD-first `/sessions.csv` save with LittleFS rolling 15-session cap** | Both microSD and LittleFS flash are non-volatile (survive power-off). `SAVE` prefers the `VSPI` SD slot (`CS=5`, unlimited history, cleanly unmounts after write) and falls back to LittleFS flash capped at the **last 15 sessions** (oldest dropped on save, monotonic IDs) so internal flash never fills up. |
 | 19 | **Bluetooth rune icon (orange/green)** | Replaced `ADV` ("Advertising") / `BLE ON` text with a clean Bluetooth icon next to the battery/plug icon: orange = advertising/waiting, green = connected. |
 | 20 | **Double-chime on session end via `FM8002E` (`IO26` / `IO4`)** | Board has no onboard buzzer, only the `FM8002E` amp + 2-pin `SPK` jack (`IO4` active-LOW enable, `IO26` DAC). Muted when idle; plays chime on `SESSION END?` if a speaker is attached. |
 | 21 | **Smooth proportional typography (`FreeSansBold` 9/12/18/24pt)** | Replaced blocky scaled 5×7 GLCD metrics/headers/buttons with built-in LovyanGFX `FreeSansBold` proportional fonts (`24pt` split hero, `18pt` boot logo, `12pt` tiles/popup title, `9pt` header/buttons/popup values), keeping crisp `Font0` micro-labels. |
+| 22 | **`STATS` comparison page (last vs. previous 10 sessions)** | Bottom bar split into `RESET` + `STATS`. `STATS` reads the latest 11 saved sessions (SD first, else LittleFS), compares `LAST` vs `AVG` of previous up to 10 with color-coded `DIFF` (`TIME`, `DIST`, `SPLIT`, `WATTS`, `SPM`), and draws a Watts trend bar chart (latest highlighted in cyan). Auto-returns on handle pull or `BACK` tap. |
 
 ---
 
@@ -141,6 +142,6 @@ pio device monitor --port /dev/serial/by-id/usb-1a86_USB_Serial-if00-port0 --bau
 - [x] Add auto-pause session summary popup (`10 s` idle) with `RESUME`, auto-resume on stroke, and `SAVE` to LittleFS `/sessions.csv`
 - [ ] Optional: plug in LiPo battery and re-check plugged-in vs battery voltage threshold (`4.16 V`)
 - [x] Upgrade dashboard typography to smooth proportional fonts (`FreeSansBold` 9/12/18/24pt)
-- [ ] Smoke-test WebGUI connection in [ESPRowingMonitor-WebGUI](https://abasz.github.io/ESPRowingMonitor-WebGUI/) (optional)
+- [x] Smoke-test WebGUI connection in [ESPRowingMonitor-WebGUI](https://abasz.github.io/ESPRowingMonitor-WebGUI/) (verified working)
 - [ ] Wire sensor onto WaterRower A1, log real strokes, and calibrate `FLYWHEEL_INERTIA`, `SPROCKET_RADIUS`, drag bounds, and debounce
 - [ ] Design/print vertical A1 footboard enclosure

@@ -5,6 +5,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
+#include <vector>
 
 #include "Arduino.h"
 #include "LittleFS.h"
@@ -60,6 +62,10 @@ namespace
     constexpr int sdMosiPin = 23;
     constexpr int sdCsPin = 5;
 
+    // Rolling session cap for internal LittleFS flash (SD card remains unlimited)
+    constexpr std::size_t maxFlashSessions = 15;
+    constexpr std::size_t statsPrevWindow = 10;
+
     // Session auto-pause detection: show summary popup after no strokes/impulses for this long.
     constexpr std::uint64_t idlePauseMs = 10'000ULL;
 
@@ -106,7 +112,9 @@ namespace
     constexpr int btnY = 288;
     constexpr int btnH = 26;
     constexpr int resetBtnX = pad;
-    constexpr int resetBtnW = cardW;
+    constexpr int resetBtnW = 136;
+    constexpr int statsBtnX = resetBtnX + resetBtnW + pad;
+    constexpr int statsBtnW = cardW - resetBtnW - pad; // 86
 
     struct DisplayState
     {
@@ -125,8 +133,11 @@ namespace
         unsigned short lastActivityStrokeCount = 0U;
         int lastActivityDistM = 0;
 
-        // Summary popup state
+        // Summary popup & stats page state
         bool summaryOpen = false;
+        bool statsOpen = false;
+        unsigned int statsOpenImpulseUs = 0U;
+        unsigned short statsOpenStrokeCount = 0U;
         unsigned long long pauseOpenedAtMs = 0ULL;
         unsigned int pauseImpulseUs = 0U;
         unsigned short pauseStrokeCount = 0U;
@@ -311,14 +322,19 @@ namespace
         drawCardFrame(rightX, row3Y, halfW, row3H, "TIME");
         drawCardFrame(pad, curveY, cardW, curveH, "FORCE CURVE");
 
-        // Reset button (full width for easy tapping while rowing)
+        // Bottom action bar: RESET (left) + STATS (right)
         tft.fillRoundRect(resetBtnX, btnY, resetBtnW, btnH, 5, colResetBtn);
         tft.drawRoundRect(resetBtnX, btnY, resetBtnW, btnH, 5, colBorder);
         tft.setFont(&fonts::FreeSansBold9pt7b);
         tft.setTextDatum(textdatum_t::middle_center);
         tft.setTextColor(colText, colResetBtn);
         tft.setTextSize(1);
-        tft.drawString("RESET WORKOUT", resetBtnX + resetBtnW / 2, btnY + btnH / 2);
+        tft.drawString("RESET", resetBtnX + resetBtnW / 2, btnY + btnH / 2);
+
+        tft.fillRoundRect(statsBtnX, btnY, statsBtnW, btnH, 5, colSaveBtn);
+        tft.drawRoundRect(statsBtnX, btnY, statsBtnW, btnH, 5, colAccent);
+        tft.setTextColor(colText, colSaveBtn);
+        tft.drawString("STATS", statsBtnX + statsBtnW / 2, btnY + btnH / 2);
     }
 
     int readBatteryPinMv()
@@ -435,11 +451,135 @@ namespace
         tft.drawString("SAVE", saveBtnX + saveBtnW / 2, popBtnY + popBtnH / 2);
     }
 
+    struct SessionRecord
+    {
+        int id = 0;
+        int elapsedSec = 0;
+        int distanceM = 0;
+        unsigned short strokes = 0U;
+        float avgSplitSec = 0.0F;
+        int avgWatts = 0;
+        int avgSpm = 0;
+    };
+
+    bool parseSessionLine(const char *line, SessionRecord &out)
+    {
+        unsigned int strokesTmp = 0U;
+        const int parsed = std::sscanf(line, "%d,%d,%d,%u,%f,%d,%d",
+                                       &out.id, &out.elapsedSec, &out.distanceM,
+                                       &strokesTmp, &out.avgSplitSec, &out.avgWatts, &out.avgSpm);
+        if (parsed != 7 || out.id <= 0)
+        {
+            return false;
+        }
+        out.strokes = static_cast<unsigned short>(strokesTmp);
+        return true;
+    }
+
     struct SaveResult
     {
         int sessionId = -1;
         bool onSd = false;
     };
+
+    template <typename FileT>
+    std::vector<SessionRecord> readSessionsFromFile(FileT &file)
+    {
+        std::vector<SessionRecord> records;
+        char line[96];
+        std::size_t pos = 0;
+        while (file && file.available())
+        {
+            const int ch = file.read();
+            if (ch < 0)
+            {
+                break;
+            }
+            if (ch == '\r')
+            {
+                continue;
+            }
+            if (ch == '\n')
+            {
+                line[pos] = '\0';
+                SessionRecord rec{};
+                if (parseSessionLine(line, rec))
+                {
+                    records.push_back(rec);
+                }
+                pos = 0;
+                continue;
+            }
+            if (pos + 1 < sizeof(line))
+            {
+                line[pos++] = static_cast<char>(ch);
+            }
+        }
+        if (pos > 0)
+        {
+            line[pos] = '\0';
+            SessionRecord rec{};
+            if (parseSessionLine(line, rec))
+            {
+                records.push_back(rec);
+            }
+        }
+        return records;
+    }
+
+    void formatCsvRow(const SessionRecord &rec, char *out, const std::size_t outSize)
+    {
+        std::snprintf(out, outSize, "%d,%d,%d,%u,%.1f,%d,%d\n",
+                      rec.id, rec.elapsedSec, rec.distanceM, rec.strokes,
+                      rec.avgSplitSec, rec.avgWatts, rec.avgSpm);
+    }
+
+    std::vector<SessionRecord> loadRecentSessions(const std::size_t maxCount, bool &fromSd)
+    {
+        fromSd = false;
+        std::vector<SessionRecord> all;
+
+        // 1. Try microSD first
+        sdSpi.begin(sdSckPin, sdMisoPin, sdMosiPin, sdCsPin);
+        SdFat sd;
+        if (sd.begin(SdSpiConfig(sdCsPin, SHARED_SPI, SD_SCK_MHZ(10), &sdSpi)))
+        {
+            fromSd = true;
+            if (sd.exists("/sessions.csv"))
+            {
+                FsFile rf = sd.open("/sessions.csv", O_RDONLY);
+                all = readSessionsFromFile(rf);
+                if (rf)
+                {
+                    rf.close();
+                }
+            }
+            sd.end();
+            sdSpi.end();
+        }
+        else
+        {
+            sd.end();
+            sdSpi.end();
+
+            // 2. Fallback to internal LittleFS flash
+            if (LittleFS.begin(true) && LittleFS.exists("/sessions.csv"))
+            {
+                File rf = LittleFS.open("/sessions.csv", FILE_READ);
+                all = readSessionsFromFile(rf);
+                if (rf)
+                {
+                    rf.close();
+                }
+            }
+        }
+
+        if (all.size() > maxCount)
+        {
+            all.erase(all.begin(), all.begin() + static_cast<std::ptrdiff_t>(all.size() - maxCount));
+        }
+        return all;
+    }
 
     SaveResult saveSessionToSd(const DisplayState &state)
     {
@@ -453,26 +593,19 @@ namespace
         }
 
         const char *path = "/sessions.csv";
-        int sessionId = 1;
-        bool hasFile = sd.exists(path);
+        int nextId = 1;
+        const bool hasFile = sd.exists(path);
         if (hasFile)
         {
             FsFile rf = sd.open(path, O_RDONLY);
-            while (rf && rf.available())
-            {
-                if (rf.read() == '\n')
-                {
-                    ++sessionId;
-                }
-            }
+            const auto existing = readSessionsFromFile(rf);
             if (rf)
             {
                 rf.close();
             }
-            // Header line counts as 1 newline, so first data row becomes #1
-            if (sessionId > 1)
+            if (!existing.empty())
             {
-                --sessionId;
+                nextId = existing.back().id + 1;
             }
         }
 
@@ -487,10 +620,18 @@ namespace
         {
             wf.println("session,elapsed_s,distance_m,strokes,avg_split_s,avg_watts,avg_spm");
         }
+
+        SessionRecord rec{
+            .id = nextId,
+            .elapsedSec = state.summaryElapsedSec,
+            .distanceM = state.summaryDistM,
+            .strokes = state.summaryStrokes,
+            .avgSplitSec = state.summaryAvgSplitSec,
+            .avgWatts = state.summaryAvgWatts,
+            .avgSpm = state.summaryAvgSpm,
+        };
         char line[96];
-        std::snprintf(line, sizeof(line), "%d,%d,%d,%u,%.1f,%d,%d\n",
-                      sessionId, state.summaryElapsedSec, state.summaryDistM, state.summaryStrokes,
-                      state.summaryAvgSplitSec, state.summaryAvgWatts, state.summaryAvgSpm);
+        formatCsvRow(rec, line, sizeof(line));
         wf.print(line);
         wf.sync();
         wf.close();
@@ -498,7 +639,7 @@ namespace
         sdSpi.end();
 
         Serial.printf("SESSION_SAVED,SD,%s", line);
-        return {.sessionId = sessionId, .onSd = true};
+        return {.sessionId = nextId, .onSd = true};
     }
 
     SaveResult saveSessionToFlash(const DisplayState &state)
@@ -516,62 +657,278 @@ namespace
             return {};
         }
 
-        int sessionId = 1;
         const char *path = "/sessions.csv";
+        std::vector<SessionRecord> records;
         if (LittleFS.exists(path))
         {
             File rf = LittleFS.open(path, FILE_READ);
-            while (rf && rf.available())
-            {
-                if (rf.read() == '\n')
-                {
-                    ++sessionId;
-                }
-            }
+            records = readSessionsFromFile(rf);
             if (rf)
             {
                 rf.close();
             }
-            if (sessionId > 1)
-            {
-                --sessionId;
-            }
-        }
-        else
-        {
-            File hf = LittleFS.open(path, FILE_WRITE);
-            if (hf)
-            {
-                hf.println("session,elapsed_s,distance_m,strokes,avg_split_s,avg_watts,avg_spm");
-                hf.close();
-            }
         }
 
-        File wf = LittleFS.open(path, FILE_APPEND);
+        const int nextId = records.empty() ? 1 : (records.back().id + 1);
+        records.push_back(SessionRecord{
+            .id = nextId,
+            .elapsedSec = state.summaryElapsedSec,
+            .distanceM = state.summaryDistM,
+            .strokes = state.summaryStrokes,
+            .avgSplitSec = state.summaryAvgSplitSec,
+            .avgWatts = state.summaryAvgWatts,
+            .avgSpm = state.summaryAvgSpm,
+        });
+
+        // Keep strictly the last maxFlashSessions entries so internal flash never fills up
+        if (records.size() > maxFlashSessions)
+        {
+            records.erase(records.begin(), records.begin() + static_cast<std::ptrdiff_t>(records.size() - maxFlashSessions));
+        }
+
+        File wf = LittleFS.open(path, FILE_WRITE);
         if (!wf)
         {
             return {};
         }
+        wf.println("session,elapsed_s,distance_m,strokes,avg_split_s,avg_watts,avg_spm");
         char line[96];
-        std::snprintf(line, sizeof(line), "%d,%d,%d,%u,%.1f,%d,%d\n",
-                      sessionId, state.summaryElapsedSec, state.summaryDistM, state.summaryStrokes,
-                      state.summaryAvgSplitSec, state.summaryAvgWatts, state.summaryAvgSpm);
-        wf.print(line);
+        for (const auto &rec : records)
+        {
+            formatCsvRow(rec, line, sizeof(line));
+            wf.print(line);
+        }
         wf.close();
 
+        formatCsvRow(records.back(), line, sizeof(line));
         Serial.printf("SESSION_SAVED,FLASH,%s", line);
-        return {.sessionId = sessionId, .onSd = false};
+        return {.sessionId = nextId, .onSd = false};
     }
 
     SaveResult saveSession(const DisplayState &state)
     {
-        // Prefer microSD when inserted; fall back to onboard LittleFS flash otherwise.
+        // Prefer microSD when inserted (unlimited); fall back to LittleFS flash (last 15 sessions).
         const auto sdRes = saveSessionToSd(state);
         if (sdRes.sessionId > 0)
         {
             return sdRes;
         }
         return saveSessionToFlash(state);
+    }
+
+    void drawStatsPage(const std::vector<SessionRecord> &sessions, const bool fromSd)
+    {
+        tft.fillScreen(colBg);
+
+        // Header
+        tft.setFont(&fonts::FreeSansBold12pt7b);
+        tft.setTextDatum(textdatum_t::top_left);
+        tft.setTextSize(1);
+        tft.setTextColor(colAccent, colBg);
+        tft.drawString("STATS", pad + 2, 4);
+
+        tft.setFont(&fonts::Font0);
+        tft.setTextDatum(textdatum_t::top_right);
+        tft.setTextColor(colMuted, colBg);
+        char tag[32];
+        if (sessions.size() > 1)
+        {
+            std::snprintf(tag, sizeof(tag), "%s | LAST VS PREV %u", fromSd ? "SD" : "FLASH",
+                          static_cast<unsigned>(sessions.size() - 1));
+        }
+        else
+        {
+            std::snprintf(tag, sizeof(tag), "%s | %u SAVED", fromSd ? "SD" : "FLASH",
+                          static_cast<unsigned>(sessions.size()));
+        }
+        tft.drawString(tag, screenW - pad - 2, 11);
+
+        tft.drawFastHLine(pad, 28, cardW, colBorder);
+
+        if (sessions.empty())
+        {
+            tft.setFont(&fonts::FreeSansBold9pt7b);
+            tft.setTextDatum(textdatum_t::middle_center);
+            tft.setTextColor(colMuted, colBg);
+            tft.drawString("No saved sessions yet", screenW / 2, 128);
+            tft.setFont(&fonts::Font0);
+            tft.drawString("Finish a workout and tap SAVE", screenW / 2, 152);
+            tft.drawString("Flash keeps last 15 | SD unlimited", screenW / 2, 168);
+        }
+        else
+        {
+            const auto &last = sessions.back();
+            const std::size_t prevCount = sessions.size() - 1;
+            const bool hasAvg = prevCount > 0;
+
+            float avgTime = 0.0F;
+            float avgDist = 0.0F;
+            float avgSplit = 0.0F;
+            float avgWatts = 0.0F;
+            float avgSpm = 0.0F;
+            int splitSamples = 0;
+
+            for (std::size_t i = 0; i < prevCount; ++i)
+            {
+                avgTime += static_cast<float>(sessions[i].elapsedSec);
+                avgDist += static_cast<float>(sessions[i].distanceM);
+                avgWatts += static_cast<float>(sessions[i].avgWatts);
+                avgSpm += static_cast<float>(sessions[i].avgSpm);
+                if (sessions[i].avgSplitSec > 0.0F)
+                {
+                    avgSplit += sessions[i].avgSplitSec;
+                    ++splitSamples;
+                }
+            }
+            if (hasAvg)
+            {
+                const float denom = static_cast<float>(prevCount);
+                avgTime /= denom;
+                avgDist /= denom;
+                avgWatts /= denom;
+                avgSpm /= denom;
+                if (splitSamples > 0)
+                {
+                    avgSplit /= static_cast<float>(splitSamples);
+                }
+            }
+
+            // Comparison card
+            constexpr int tblY = 34;
+            constexpr int tblH = 172;
+            tft.fillRoundRect(pad, tblY, cardW, tblH, 6, colCard);
+            tft.drawRoundRect(pad, tblY, cardW, tblH, 6, colBorder);
+
+            // Column headers
+            tft.setFont(&fonts::Font0);
+            tft.setTextColor(colMuted, colCard);
+            tft.setTextDatum(textdatum_t::top_left);
+            std::snprintf(tag, sizeof(tag), "#%d", last.id);
+            tft.drawString(tag, pad + 8, tblY + 7);
+            tft.setTextDatum(textdatum_t::top_right);
+            tft.drawString("LAST", 118, tblY + 7);
+            tft.drawString("AVG", 172, tblY + 7);
+            tft.drawString("DIFF", 228, tblY + 7);
+            tft.drawFastHLine(pad + 6, tblY + 20, cardW - 12, colBorder);
+
+            auto drawCompRow = [&](const int rowIdx, const char *label, const char *lastStr, const char *avgStr,
+                                   const char *diffStr, const std::uint16_t diffCol)
+            {
+                const int y = tblY + 37 + rowIdx * 28;
+                tft.setFont(&fonts::Font0);
+                tft.setTextDatum(textdatum_t::middle_left);
+                tft.setTextColor(colMuted, colCard);
+                tft.drawString(label, pad + 8, y);
+
+                tft.setFont(&fonts::FreeSansBold9pt7b);
+                tft.setTextDatum(textdatum_t::middle_right);
+                tft.setTextColor(colText, colCard);
+                tft.drawString(lastStr, 118, y);
+
+                tft.setFont(&fonts::Font0);
+                tft.setTextColor(colMuted, colCard);
+                tft.drawString(hasAvg ? avgStr : "--", 172, y);
+
+                tft.setTextColor(hasAvg ? diffCol : colMuted, colCard);
+                tft.drawString(hasAvg ? diffStr : "--", 228, y);
+
+                if (rowIdx < 4)
+                {
+                    tft.drawFastHLine(pad + 8, y + 14, cardW - 16, 0x18E3);
+                }
+            };
+
+            char lastBuf[16];
+            char avgBuf[16];
+            char diffBuf[16];
+
+            // 0: TIME
+            formatElapsed(last.elapsedSec, lastBuf, sizeof(lastBuf));
+            formatElapsed(static_cast<int>(std::lround(avgTime)), avgBuf, sizeof(avgBuf));
+            const int dTime = last.elapsedSec - static_cast<int>(std::lround(avgTime));
+            std::snprintf(diffBuf, sizeof(diffBuf), "%+ds", dTime);
+            drawCompRow(0, "TIME", lastBuf, avgBuf, diffBuf, dTime >= 0 ? colForce : colBleWait);
+
+            // 1: DISTANCE
+            std::snprintf(lastBuf, sizeof(lastBuf), "%d", last.distanceM);
+            std::snprintf(avgBuf, sizeof(avgBuf), "%d", static_cast<int>(std::lround(avgDist)));
+            const int dDist = last.distanceM - static_cast<int>(std::lround(avgDist));
+            std::snprintf(diffBuf, sizeof(diffBuf), "%+d", dDist);
+            drawCompRow(1, "DIST m", lastBuf, avgBuf, diffBuf, dDist >= 0 ? colForce : colBleWait);
+
+            // 2: AVG SPLIT (lower = faster = green!)
+            formatSplit(last.avgSplitSec, lastBuf, sizeof(lastBuf));
+            formatSplit(avgSplit, avgBuf, sizeof(avgBuf));
+            const float dSplit = last.avgSplitSec - avgSplit;
+            if (last.avgSplitSec > 0.0F && avgSplit > 0.0F)
+            {
+                std::snprintf(diffBuf, sizeof(diffBuf), "%+.1fs", dSplit);
+            }
+            else
+            {
+                std::snprintf(diffBuf, sizeof(diffBuf), "--");
+            }
+            drawCompRow(2, "SPLIT", lastBuf, avgBuf, diffBuf, dSplit <= 0.0F ? colForce : colBatLow);
+
+            // 3: AVG WATTS (higher = better = green)
+            std::snprintf(lastBuf, sizeof(lastBuf), "%d", last.avgWatts);
+            std::snprintf(avgBuf, sizeof(avgBuf), "%d", static_cast<int>(std::lround(avgWatts)));
+            const int dWatts = last.avgWatts - static_cast<int>(std::lround(avgWatts));
+            std::snprintf(diffBuf, sizeof(diffBuf), "%+dW", dWatts);
+            drawCompRow(3, "WATTS", lastBuf, avgBuf, diffBuf, dWatts >= 0 ? colForce : colBatLow);
+
+            // 4: AVG SPM
+            std::snprintf(lastBuf, sizeof(lastBuf), "%d", last.avgSpm);
+            std::snprintf(avgBuf, sizeof(avgBuf), "%d", static_cast<int>(std::lround(avgSpm)));
+            const int dSpm = last.avgSpm - static_cast<int>(std::lround(avgSpm));
+            std::snprintf(diffBuf, sizeof(diffBuf), "%+d", dSpm);
+            drawCompRow(4, "SPM", lastBuf, avgBuf, diffBuf, colAccent);
+
+            // Trend bar chart: Avg Watts across last sessions (latest highlighted in cyan/green)
+            constexpr int chartY = 212;
+            constexpr int chartH = 70;
+            tft.fillRoundRect(pad, chartY, cardW, chartH, 6, colCard);
+            tft.drawRoundRect(pad, chartY, cardW, chartH, 6, colBorder);
+            tft.setFont(&fonts::Font0);
+            tft.setTextDatum(textdatum_t::top_left);
+            tft.setTextColor(colMuted, colCard);
+            tft.drawString("WATTS TREND (LAST = CYAN)", pad + 8, chartY + 5);
+
+            int maxW = 10;
+            for (const auto &s : sessions)
+            {
+                maxW = std::max(maxW, s.avgWatts);
+            }
+
+            const int plotX = pad + 8;
+            const int plotY = chartY + 18;
+            const int plotW = cardW - 16;
+            const int plotH = chartH - 24;
+            const int count = static_cast<int>(sessions.size());
+            const int gap = 3;
+            const int barW = std::max(6, (plotW - gap * (count - 1)) / std::max(1, count));
+            const int totalW = count * barW + (count - 1) * gap;
+            const int startX = plotX + (plotW - totalW) / 2;
+
+            for (int i = 0; i < count; ++i)
+            {
+                const int watts = sessions[i].avgWatts;
+                const int h = watts > 0 ? std::max(3, (watts * plotH) / maxW) : 2;
+                const int bx = startX + i * (barW + gap);
+                const int by = plotY + plotH - h;
+                const bool isLast = (i == count - 1);
+                tft.fillRoundRect(bx, by, barW, h, 2, isLast ? colAccent : colBorder);
+            }
+        }
+
+        // Full-width BACK button
+        tft.fillRoundRect(pad, btnY, cardW, btnH, 5, colSaveBtn);
+        tft.drawRoundRect(pad, btnY, cardW, btnH, 5, colAccent);
+        tft.setFont(&fonts::FreeSansBold9pt7b);
+        tft.setTextDatum(textdatum_t::middle_center);
+        tft.setTextColor(colText, colSaveBtn);
+        tft.setTextSize(1);
+        tft.drawString("BACK", screenW / 2, btnY + btnH / 2);
     }
 
     void resetWorkoutState(DisplayState &state, const DisplayService::Snapshot &snap, const unsigned long long nowMs,
@@ -783,6 +1140,28 @@ void DisplayService::runTask()
             state.lastTouchMs = static_cast<std::uint32_t>(nowMs);
         }
 
+        // If STATS page is open, wait for BACK tap or new rowing activity
+        if (state.statsOpen)
+        {
+            const bool resumedByRowing = (snap.lastImpulseTimeUs != state.statsOpenImpulseUs) ||
+                                         (snap.strokeCount > state.statsOpenStrokeCount);
+            const bool tappedBack = touched && tx >= pad && tx <= pad + cardW &&
+                                    ty >= btnY && ty <= btnY + btnH;
+
+            if (resumedByRowing || tappedBack)
+            {
+                state.statsOpen = false;
+                drawStaticDashboard();
+                invalidateDashboard(state, lastForceCount);
+                if (tappedBack)
+                {
+                    vTaskDelay(pdMS_TO_TICKS(250));
+                }
+            }
+            vTaskDelay(pdMS_TO_TICKS(80));
+            continue;
+        }
+
         // If summary popup is currently open, handle RESUME, SAVE, or auto-resume on rowing
         if (state.summaryOpen)
         {
@@ -838,7 +1217,19 @@ void DisplayService::runTask()
             continue;
         }
 
-        // Full-width RESET button on live dashboard
+        // Bottom buttons on live dashboard: RESET (left) + STATS (right)
+        if (touched && tx >= statsBtnX && tx <= statsBtnX + statsBtnW && ty >= btnY && ty <= btnY + btnH)
+        {
+            bool fromSd = false;
+            const auto recent = loadRecentSessions(statsPrevWindow + 1, fromSd);
+            state.statsOpen = true;
+            state.statsOpenImpulseUs = snap.lastImpulseTimeUs;
+            state.statsOpenStrokeCount = snap.strokeCount;
+            drawStatsPage(recent, fromSd);
+            vTaskDelay(pdMS_TO_TICKS(250));
+            continue;
+        }
+
         if (touched && tx >= resetBtnX && tx <= resetBtnX + resetBtnW && ty >= btnY && ty <= btnY + btnH && !state.resetFlash)
         {
             resetWorkoutState(state, snap, nowMs, currentSplitSec, currentSpm, lastForceCount);
@@ -859,7 +1250,7 @@ void DisplayService::runTask()
             tft.setTextDatum(textdatum_t::middle_center);
             tft.setTextColor(colText, colResetBtn);
             tft.setTextSize(1);
-            tft.drawString("RESET WORKOUT", resetBtnX + resetBtnW / 2, btnY + btnH / 2);
+            tft.drawString("RESET", resetBtnX + resetBtnW / 2, btnY + btnH / 2);
         }
 
         // Displayed workout totals

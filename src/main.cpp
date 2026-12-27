@@ -22,10 +22,17 @@
 #endif
 
 #include "./utils/configuration.h"
+#if defined(ENABLE_DISPLAY) && ENABLE_DISPLAY
+    #include "./peripherals/display/display.service.h"
+#endif
 
 namespace
 {
     unsigned long lastUpdateTime = 0UL;
+#if defined(ENABLE_DISPLAY) && ENABLE_DISPLAY
+    DisplayService displayService;
+    unsigned long lastDisplayPublishTime = 0UL;
+#endif
 }
 
 void setup()
@@ -47,6 +54,9 @@ void setup()
     peripheralController.begin();
     powerManagerController.begin();
     strokeController.begin();
+#if defined(ENABLE_DISPLAY) && ENABLE_DISPLAY
+    displayService.begin();
+#endif
 
     if constexpr (Configurations::batteryPinNumber != GPIO_NUM_NC)
     {
@@ -93,6 +103,14 @@ void loop()
         peripheralController.updateData(strokeController.getAllData());
         lastUpdateTime = now;
     }
+
+#if defined(ENABLE_DISPLAY) && ENABLE_DISPLAY
+    if (strokeController.getStrokeCount() != strokeController.getPreviousStrokeCount() || now - lastDisplayPublishTime >= 100UL)
+    {
+        displayService.updateSnapshot(strokeController.getAllData(), strokeController.getLastImpulseTime(), peripheralController.isAnyDeviceConnected());
+        lastDisplayPublishTime = now;
+    }
+#endif
 
     if (strokeController.getStrokeCount() != strokeController.getPreviousStrokeCount())
     {

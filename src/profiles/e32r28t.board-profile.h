@@ -30,15 +30,23 @@
 #define WAKEUP_SENSOR_PIN_NUMBER GPIO_NUM_NC
 #define SD_CARD_CHIP_SELECT_PIN GPIO_NUM_NC // Onboard microSD slot CS is GPIO_NUM_5 if enabled later
 
+// Display settings (E32R28T 240x320 TFT in vertical portrait mode, LovyanGFX on Core 0)
+#define ENABLE_DISPLAY true
+#define DISPLAY_ROTATION 0      // 0 = portrait, 2 = portrait flipped 180 deg
+#define DISPLAY_USE_ST7789 false // Set true if panel turns out to be ST7789
+#define DISPLAY_INVERT false     // Set true if colors appear inverted
+#define DISPLAY_RGB_ORDER false  // Set true if Red and Blue appear swapped
+#define DISPLAY_BL_PIN 21
+
 // Device power management settings
-// IMPORTANT: GPIO_NUM_34 is wired to the onboard LDR light sensor, not a battery divider.
-#define BATTERY_PIN_NUMBER GPIO_NUM_NC
+// Verified on hardware: IO34 is BAT_ADC behind a 2:1 resistor divider (2097 mV = 4.19 V on USB, insensitive to light).
+#define BATTERY_PIN_NUMBER GPIO_NUM_34
 #define VOLTAGE_DIVIDER_RATIO 2
 #define BATTERY_VOLTAGE_MIN 3.3
-#define BATTERY_VOLTAGE_MAX 4.00
+#define BATTERY_VOLTAGE_MAX 4.15
 #define BATTERY_LEVEL_ARRAY_LENGTH 5
 #define INITIAL_BATTERY_LEVEL_MEASUREMENT_COUNT 10
 #define BATTERY_MEASUREMENT_FREQUENCY 10
-#define DEEP_SLEEP_TIMEOUT 2
+#define DEEP_SLEEP_TIMEOUT 0 // Disabled: board uses a physical battery ON/OFF switch
 
 // NOLINTEND(cppcoreguidelines-macro-usage,cppcoreguidelines-macro-to-enum)

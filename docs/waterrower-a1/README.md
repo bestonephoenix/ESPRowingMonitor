@@ -46,15 +46,15 @@ GND  ──────────────────────┘
 - **Firmware note:** `GPIO_NUM_35` is input-only with no internal pull-up; `flywheel.service.cpp` and `power-manager.service.cpp` check `GPIO_IS_VALID_OUTPUT_GPIO(...)` so they select `INPUT` instead of `INPUT_PULLUP` and skip `rtc_gpio_pullup_en(...)` on input-only pins.
 - **Upgrade path:** If switching to a 3-wire Hall sensor (e.g., A3144) later, the exact same `GND / IO35 / 3.3V` plug already provides all three lines.
 
-### Onboard Peripherals (`E32R28T` Standard — Verify During Bring-Up)
+### Onboard Peripherals (`E32R28T` — Hardware Verified)
 
 | Peripheral | Signals / GPIOs | Status |
 |---|---|---|
-| **TFT Display (`ILI9341` expected)** | `MOSI=13`, `MISO=12`, `SCLK=14`, `CS=15`, `DC=2`, `RST=EN`, `BL=21` | Pending display test |
-| **Resistive Touch (`XPT2046` expected)** | `CLK=25`, `DIN=32`, `DO=39`, `CS=33`, `IRQ=36` | Pending touch test |
-| **MicroSD Slot** | `MOSI=23`, `MISO=19`, `SCK=18`, `CS=5` | Disabled for now (`SD_CARD_CHIP_SELECT_PIN = GPIO_NUM_NC`) |
-| **Onboard RGB LED** | `R=4`, `G=16`, `B=17` (active-low) | Disabled for now (`LED_PIN = GPIO_NUM_NC`) |
-| **Onboard LDR (Light Sensor)** | `IO34` | Do not use for battery sensing (`BATTERY_PIN_NUMBER = GPIO_NUM_NC`) |
+| **TFT Display (`ILI9341`)** | `MOSI=13`, `MISO=12`, `SCLK=14`, `CS=15`, `DC=2`, `RST=EN`, `BL=21` | **Verified** (`rotation=0` portrait `240×320`, `invert=false`, `rgb_order=false`, crisp R/G/B/W & unclipped corners) |
+| **Resistive Touch (`XPT2046`)** | `CLK=25`, `DIN=32`, `DO=39`, `CS=33`, `IRQ=36` (software SPI) | **Verified** (`offset_rotation=4` flips Y to match portrait `rotation=0`; `RESET WORKOUT` hits cleanly) |
+| **MicroSD Slot** | `MOSI=23`, `MISO=19`, `SCK=18`, `CS=5` (`VSPI`) | Used by `SAVE` button for `/sessions.csv` (auto-detects card, unmounts after write; falls back to LittleFS flash if absent) |
+| **Audio Amplifier (`FM8002E`)** | `DAC=26`, `ENABLE=4` (active-LOW) | No piezo buzzer onboard; plays double-chime on `SESSION END?` if an external 2-pin speaker is plugged into `SPK` |
+| **Battery ADC (`BAT_ADC`)** | `IO34` (2:1 divider, `100k/100k`) + `TP4054` charger | **Verified** (`2097 mV` = `4.194 V` on USB, flashlight-insensitive — not an LDR; `BATTERY_PIN_NUMBER = GPIO_NUM_34`) |
 
 ---
 
@@ -109,11 +109,21 @@ pio device monitor --port /dev/serial/by-id/usb-1a86_USB_Serial-if00-port0 --bau
 | 4 | **Install PlatformIO via `uv` with Python 3.12** | Host default `python3` is Homebrew Python 3.15.3; Python 3.12 isolates PlatformIO dependencies cleanly. |
 | 5 | **Use `IO35` + `GND` + `3.3V` with external 10 kΩ pull-up** | Keeps the entire sensor harness on a single 4-pin plug, leaves the `SPI` header untouched, preserves `RTC_GPIO5` wake-on-row, and is ready for a 3-wire Hall sensor upgrade. |
 | 6 | **Guard `INPUT_PULLUP` / `rtc_gpio_pullup_en` with `GPIO_IS_VALID_OUTPUT_GPIO`** | Input-only ESP32 GPIOs (34–39) have no internal pull-up; avoids misleading/invalid pull-up calls while preserving behavior for all existing boards. |
-| 7 | **Set `BATTERY_PIN_NUMBER = GPIO_NUM_NC`** | `generic.board-profile.h` defaults to `GPIO_NUM_34`, which is connected to the onboard LDR on CYD/`E32R28T` boards. |
+| 7 | **Enable `BATTERY_PIN_NUMBER = GPIO_NUM_34` (`2:1` divider, `3.3–4.15 V`)** | Originally assumed `IO34` was an LDR (Sunton CYD); hardware test proved `IO34` reads `2097 mV` (`4.194 V` on USB) and is light-insensitive — confirming the `E32R28T` `BAT_ADC` circuit. |
 | 8 | **Configure 6 magnets (`IMPULSES_PER_REVOLUTION = 6`)** | All 6 magnets are now installed on the WaterRower A1 clutch ring. |
 | 9 | **Enable `ENABLE_RUNTIME_SETTINGS = true` with wide drag bounds** | Lets us calibrate `FLYWHEEL_INERTIA`, `SPROCKET_RADIUS`, `ROTATION_DEBOUNCE_TIME_MIN`, and drag thresholds live via WebGUI before locking values in. |
 | 10 | **Portrait (`240 × 320`) screen orientation** | Matches intended vertical mounting on the WaterRower A1 footboard. |
-| 11 | **Core 0 display task, Core 1 physics/interrupts** *(upcoming)* | Keeps sensor timing jitter-free; BLE (`NimBLE`) is already pinned to Core 0. |
+| 11 | **Core 0 display task, Core 1 physics/interrupts** | Keeps sensor timing jitter-free; BLE (`NimBLE`) is already pinned to Core 0. Snapshot copied under a `portMUX_TYPE` spinlock. |
+| 12 | **Use `LovyanGFX` (`@ 1.3.2`) over `TFT_eSPI`** | Zero `User_Setup.h` patching inside `.pio/libdeps`, clean C++26 + Arduino Core 3.x build, built-in `XPT2046` software SPI + PWM backlight (`IO21`). Build uses ~935 KB flash (~71% OTA slot), 35% DRAM, 90.5% IRAM. |
+| 13 | **Software SPI for `XPT2046` touch (`spi_host = -1`, `offset_rotation = 4`)** | Avoids colliding with TFT `HSPI` (`14/13/12`) and microSD `VSPI` (`18/23/19`). `offset_rotation = 4` flips only the Y axis to match portrait `rotation=0` (verified via `RESET WORKOUT` tap). |
+| 14 | **Battery header icon with plug symbol + hysteresis (no `%` text)** | `TP4054`'s `CHRG` pin is not wired to an ESP32 GPIO, so USB/float power is inferred from `BAT_ADC` with hysteresis (`>= 4.12 V` on, `< 4.06 V` off) to prevent flickering under ADC/load jitter. Threshold can be re-checked with a LiPo attached. |
+| 15 | **Disable deep-sleep timer (`DEEP_SLEEP_TIMEOUT = 0`)** | Board will use a physical battery ON/OFF switch; previously `power-manager.controller.cpp` slept after 2 minutes of idle time with no BLE client, turning the screen off. Guarded with `if constexpr (Configurations::deepSleepTimeout > 0)`. |
+| 16 | **Auto-pause session summary popup (`10 s` idle) with `RESUME` / `SAVE`** | Freezes active time at last stroke, shows session summary (`TIME`, `DISTANCE`, `STROKES`, `AVG SPLIT`, `AVG WATTS`, `AVG SPM`), auto-resumes if rowing restarts (or on `RESUME` tap), and saves sessions to LittleFS `/sessions.csv` (+ Serial log) on `SAVE`. |
+| 17 | **Vector `ESP ROWER` boot logo** | Replaced the bring-up R/G/B/W test swatches with a crisp zero-bitmap vector logo (flywheel ring with 6 magnet ticks, rowing shell, rower silhouette, oar, water ripples, `ESP ROWER` wordmark, and boot bar). |
+| 18 | **SD-first `/sessions.csv` save with LittleFS fallback** | Both microSD and LittleFS flash are non-volatile (survive power-off). `SAVE` mounts the `VSPI` SD slot (`CS=5`) via `SdFat`, appends + syncs + cleanly unmounts (safe to remove anytime), and falls back to LittleFS if no card is inserted. |
+| 19 | **Bluetooth rune icon (orange/green)** | Replaced `ADV` ("Advertising") / `BLE ON` text with a clean Bluetooth icon next to the battery/plug icon: orange = advertising/waiting, green = connected. |
+| 20 | **Double-chime on session end via `FM8002E` (`IO26` / `IO4`)** | Board has no onboard buzzer, only the `FM8002E` amp + 2-pin `SPK` jack (`IO4` active-LOW enable, `IO26` DAC). Muted when idle; plays chime on `SESSION END?` if a speaker is attached. |
+| 21 | **Smooth proportional typography (`FreeSansBold` 9/12/18/24pt)** | Replaced blocky scaled 5×7 GLCD metrics/headers/buttons with built-in LovyanGFX `FreeSansBold` proportional fonts (`24pt` split hero, `18pt` boot logo, `12pt` tiles/popup title, `9pt` header/buttons/popup values), keeping crisp `Font0` micro-labels. |
 
 ---
 
@@ -123,8 +133,14 @@ pio device monitor --port /dev/serial/by-id/usb-1a86_USB_Serial-if00-port0 --bau
 - [x] Create `waterrower-a1-e32r28t` branch, board profile, and WaterRower A1 starter rower profile
 - [x] Guard input-only sensor pin handling (`GPIO_NUM_35`)
 - [x] Flash base `waterrowerA1-e32r28t` firmware and verify clean boot + live BLE advertisement (`WaterRower A1`, `20:9B:A9:87:8C:3E`; serial logs silent by default via `DEFAULT_CPS_LOGGING_LEVEL`)
-- [ ] Smoke-test WebGUI connection in [ESPRowingMonitor-WebGUI](https://abasz.github.io/ESPRowingMonitor-WebGUI/) (optional before display bring-up)
-- [ ] Bring up and verify display (`ILI9341` vs `ST7789`, rotation for portrait `240 × 320`, color inversion, backlight `IO21`) and `XPT2046` touch
-- [ ] Implement Core 0 portrait dashboard task (500m split, watts, SPM, distance, time, live force curve, touch reset)
+- [x] Bring up and verify display (`ILI9341`, portrait `240 × 320` `rotation=0`, `invert=false`, `rgb_order=false`, backlight `IO21`) and `XPT2046` touch response
+- [x] Implement initial Core 0 portrait dashboard task (500m split, watts, SPM, distance, time, live force curve, touch reset)
+- [x] Verify touch calibration (`offset_rotation = 4`) and `RESET WORKOUT` button alignment (full-width button)
+- [x] Verify `IO34` is `BAT_ADC` (`2097 mV` = `4.194 V` on USB), enable BLE battery reporting, and add plug/battery icon
+- [x] Disable automatic deep sleep (`DEEP_SLEEP_TIMEOUT = 0`) for physical battery power switch
+- [x] Add auto-pause session summary popup (`10 s` idle) with `RESUME`, auto-resume on stroke, and `SAVE` to LittleFS `/sessions.csv`
+- [ ] Optional: plug in LiPo battery and re-check plugged-in vs battery voltage threshold (`4.16 V`)
+- [x] Upgrade dashboard typography to smooth proportional fonts (`FreeSansBold` 9/12/18/24pt)
+- [ ] Smoke-test WebGUI connection in [ESPRowingMonitor-WebGUI](https://abasz.github.io/ESPRowingMonitor-WebGUI/) (optional)
 - [ ] Wire sensor onto WaterRower A1, log real strokes, and calibrate `FLYWHEEL_INERTIA`, `SPROCKET_RADIUS`, drag bounds, and debounce
 - [ ] Design/print vertical A1 footboard enclosure

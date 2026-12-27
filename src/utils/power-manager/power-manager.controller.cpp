@@ -21,9 +21,12 @@ void PowerManagerController::begin()
 void PowerManagerController::update(const unsigned long lastImpulseTime, const bool isDeviceConnected)
 {
     const auto now = micros();
-    if (!isDeviceConnected && now - lastImpulseTime > Configurations::deepSleepTimeout * 1'000UL)
+    if constexpr (Configurations::deepSleepTimeout > 0)
     {
-        powerManagerService.goToSleep();
+        if (!isDeviceConnected && now - lastImpulseTime > Configurations::deepSleepTimeout * 1'000UL)
+        {
+            powerManagerService.goToSleep();
+        }
     }
 
     if constexpr (Configurations::batteryPinNumber != GPIO_NUM_NC)

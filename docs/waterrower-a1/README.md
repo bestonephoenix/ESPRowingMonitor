@@ -58,25 +58,15 @@ GND  ──────────────────────┘
 
 ---
 
-## Display Orientation & Planned Portrait UI (`240 × 320`)
+## Display Orientation & Portrait UI (`240 × 320`)
 
-The display will be mounted and rendered in **vertical (portrait) mode: `240 × 320`**.
+The display is mounted and rendered in **vertical (portrait) mode: `240 × 320`**.
 
-Planned Concept2 PM5-style layout (rendered from a Core 0 FreeRTOS task reading `strokeController.getAllData()`, keeping Core 1 dedicated to interrupts and physics):
+| Boot Screen | Main Dashboard | Session End / Save | Stats Comparison |
+| :---: | :---: | :---: | :---: |
+| ![Boot screen](screenshots/boot.png) | ![Main dashboard](screenshots/main.png) | ![Session end popup](screenshots/save.png) | ![Stats comparison](screenshots/stats.png) |
 
-```text
-┌──────────────────────┐  240 px wide
-│   500m Split (lg)    │  Primary banner (e.g. 2:04.5)
-├──────────┬───────────┤
-│  Watts   │    SPM    │  Row 2
-├──────────┼───────────┤
-│ Dist (m) │   Time    │  Row 3
-├──────────┴───────────┤
-│   Live Force Curve   │  Drive handle force plot
-├──────────────────────┤
-│   [ Reset ]  [BLE]   │  Touch reset + BLE status strip
-└──────────────────────┘  320 px tall
-```
+*(Rendered mockups generated directly from the exact RGB565 palette, coordinates, and layout constants in [`src/peripherals/display/display.service.cpp`](../../src/peripherals/display/display.service.cpp), shown at 2× scale.)*
 
 ---
 
